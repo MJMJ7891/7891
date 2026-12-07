@@ -1,0 +1,572 @@
+local Players = game:GetService("Players")
+local lp = Players.LocalPlayer
+local cam = workspace.CurrentCamera
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
+
+-- ================= 卡密通接口配置 =================
+local USER_NAME = "zxcvbnm1093"
+local APP_NAME = "91"
+local QUERY_URL = "https://www.keyt.cn/kami/" .. USER_NAME .. "/check.php"
+local API_TIMEOUT = 8
+local HB_INTERVAL = 30
+local HB_FAIL_MAX = 3
+local HB_ENABLED = true
+local BIND_FILE = "dao_shengcun_bind.dat"
+
+local ACTIVE = false
+local CURRENT_KAMI = nil
+local HB_THREAD = nil
+local EXPIRY_TEXT = "未知"
+local EXPIRE_TIMESTAMP = 0
+
+local function httpGet(url)
+    local okAsync, bodyAsync = pcall(function() return game:HttpGetAsync(url) end)
+    if okAsync and bodyAsync ~= nil then return bodyAsync end
+    local okSync, bodySync = pcall(function() return game:HttpGet(url) end)
+    if okSync and bodySync ~= nil then return bodySync end
+    local req = (syn and syn.request) or (http and http.request) or http_request or request
+    if req then
+        local ok, res = pcall(req, {Url = url, Method = "GET"})
+        if ok and type(res) == "table" then return res.Body or res.body end
+    end
+    return nil
+end
+
+local function urlEncode(s)
+    return (tostring(s):gsub("([^%w%-%._~])", function(c) return string.format("%%%02X", string.byte(c)) end))
+end
+
+local function getDeviceId()
+    local ok, hw = pcall(function() if gethwid then return gethwid() end return nil end)
+    if ok and hw then return tostring(hw) end
+    local ok2, cid = pcall(function() return game:GetService("RbxAnalyticsService"):GetClientId() end)
+    if ok2 and cid then return tostring(cid) end
+    if lp and lp.UserId then return "U" .. tostring(lp.UserId) end
+    return "unknown"
+end
+
+local function fileReadText(name)
+    if not readfile then return nil end
+    local ok, txt = pcall(readfile, name)
+    if ok and type(txt) == "string" then return txt end
+    return nil
+end
+
+local function fileWriteText(name, txt)
+    if not writefile then return false end
+    return pcall(writefile, name, txt)
+end
+
+local BIND = nil
+local function loadBind()
+    local txt = fileReadText(BIND_FILE)
+    if not txt then return nil end
+    local kami, device, startAt, kind = txt:match("^(%S+)|(%S+)|(%d+)|(%S+)")
+    if not kami or not device or not startAt then return nil end
+    return {kami = kami, device = device, startAt = tonumber(startAt), kind = kind}
+end
+
+local function saveBind(kami, device, startAt, kind)
+    fileWriteText(BIND_FILE, kami .. "|" .. device .. "|" .. tostring(startAt) .. "|" .. tostring(kind or ""))
+end
+
+local function deleteBind()
+    if delfile then pcall(delfile, BIND_FILE) end
+    BIND = nil
+end
+
+local function requestWithTimeout(fn, sec)
+    local done = false
+    local gotOk = false
+    local gotBody = nil
+    task.spawn(function()
+        local ok, body = pcall(fn)
+        gotOk = ok
+        if ok and body ~= nil then gotBody = tostring(body) end
+        done = true
+    end)
+    local t0 = os.clock()
+    while not done do
+        if os.clock() - t0 >= sec then return false, nil end
+        task.wait(0.05)
+    end
+    return gotOk, gotBody
+end
+
+local function transMsg(code)
+    local map = {
+        activate = "激活成功", valid = "验证通过", permanent = "终身有效",
+        expired = "卡密已过期", banned = "卡密已被禁用", device_mismatch = "设备不匹配",
+        online_limit_reached = "在线设备数已满", invalid_card = "卡密无效",
+        too_frequent = "请求太频繁，请等1分钟再试"
+    }
+    return map[code] or tostring(code)
+end
+
+local function forceDisconnect(reason)
+    ACTIVE = false
+    if HB_THREAD then task.cancel(HB_THREAD) HB_THREAD = nil end
+    pcall(function() lp:Kick("验证失效: " .. tostring(reason)) end)
+    local hui = nil
+    pcall(function() if gethui then hui = gethui() end end)
+    local parent = hui or lp:FindFirstChildOfClass("PlayerGui")
+    if parent then
+        if parent:FindFirstChild("ForceDisconnectUI") then parent.ForceDisconnectUI:Destroy() end
+        local lockGui = Instance.new("ScreenGui")
+        lockGui.Name = "ForceDisconnectUI"
+        lockGui.IgnoreGuiInset = true
+        lockGui.DisplayOrder = 99999
+        lockGui.Parent = parent
+        local bg = Instance.new("Frame", lockGui)
+        bg.Size = UDim2.new(1, 0, 1, 0)
+        bg.BackgroundColor3 = Color3.new(0, 0, 0)
+        bg.BackgroundTransparency = 0.1
+        local text = Instance.new("TextLabel", bg)
+        text.Size = UDim2.new(1, 0, 1, 0)
+        text.BackgroundTransparency = 1
+        text.Text = "❌ 验证失效 ❌\n" .. tostring(reason) .. "\n请重新加入游戏。"
+        text.TextColor3 = Color3.fromRGB(255, 50, 50)
+        text.Font = Enum.Font.GothamBold
+        text.TextSize = 24
+        text.TextWrapped = true
+    end
+end
+
+local function verifyRemote(kami, onProgress)
+    if not kami or kami == "" then return false, "卡密为空" end
+    kami = tostring(kami):gsub("%s", "")
+    local device = getDeviceId()
+    BIND = BIND or loadBind()
+    
+    if onProgress then pcall(onProgress, 1, 1, "查询卡密") end
+
+    local ts = os.time()
+    local url = QUERY_URL .. "?card=" .. urlEncode(kami) .. "&mac=" .. urlEncode(device) .. "&app=" .. APP_NAME .. "&heart=1&t=" .. ts
+    
+    local ok, body = requestWithTimeout(function() return httpGet(url) end, API_TIMEOUT)
+
+    if not ok or not body or #body == 0 then
+        if BIND and tostring(BIND.device) == tostring(device) and BIND.kami == kami then
+            return true, "本地缓存"
+        end
+        return false, "查询接口无响应（网络或端口不通）"
+    end
+    
+    if string.sub(body, 1, 3) == "ok|" then
+        local parts = {}
+        for part in string.gmatch(body, "[^|]+") do table.insert(parts, part) end
+        
+        local startAt = os.time()
+        if BIND and BIND.kami == kami and BIND.device == device then
+            startAt = BIND.startAt
+        end
+        
+        local isPermanent = (#parts >= 2 and parts[2] == "permanent")
+        
+        if isPermanent then
+            EXPIRE_TIMESTAMP = 0
+            EXPIRY_TEXT = "终身有效"
+            BIND = {kami = kami, device = device, startAt = startAt, kind = "permanent"}
+            saveBind(kami, device, startAt, "permanent")
+        else
+            local days = tonumber(parts[3]) or 0
+            local mins = tonumber(parts[4]) or 0
+            local leftSecs = (days * 86400) + (mins * 60)
+            
+            EXPIRE_TIMESTAMP = os.time() + leftSecs
+            EXPIRY_TEXT = days .. "天" .. mins .. "分"
+            
+            BIND = {kami = kami, device = device, startAt = startAt, kind = tostring(EXPIRE_TIMESTAMP)}
+            saveBind(kami, device, startAt, tostring(EXPIRE_TIMESTAMP))
+        end
+        return true, EXPIRY_TEXT
+        
+    elseif string.sub(body, 1, 6) == "error|" then
+        local errCode = string.match(body, "error|([^|]+)") or "unknown"
+        if errCode == "too_frequent" then
+            if BIND and tostring(BIND.device) == tostring(device) and BIND.kami == kami then
+                return true, "服务器限流中，走本机缓存"
+            end
+        end
+        if errCode == "invalid_card" or errCode == "banned" or errCode == "expired" then
+            deleteBind()
+        end
+        return false, transMsg(errCode)
+    else
+        return false, "未知返回: " .. string.sub(body, 1, 20)
+    end
+end
+
+-- 右上角状态
+local function showExpiryUI(overrideText)
+    local hui = nil
+    pcall(function() if gethwid then hui = gethui() end end)
+    local parent = hui or lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui")
+    
+    local existGui = parent:FindFirstChild("ExpiryUI")
+    if not existGui then
+        local expireGui = Instance.new("ScreenGui")
+        expireGui.Name = "ExpiryUI"
+        expireGui.ResetOnSpawn = false
+        expireGui.IgnoreGuiInset = true
+        expireGui.DisplayOrder = 9998
+        expireGui.Parent = parent
+
+        local lbl = Instance.new("TextLabel")
+        lbl.Name = "ExpiryLabel"
+        lbl.Size = UDim2.new(0, 260, 0, 32)
+        lbl.Position = UDim2.new(1, -270, 0, 20)
+        lbl.BackgroundColor3 = Color3.fromRGB(20, 22, 30)
+        lbl.BackgroundTransparency = 0.2
+        lbl.TextColor3 = Color3.fromRGB(90, 230, 145)
+        lbl.Font = Enum.Font.GothamBold
+        lbl.TextSize = 14
+        lbl.Parent = expireGui
+        
+        Instance.new("UICorner", lbl).CornerRadius = UDim.new(0, 6)
+        local stroke = Instance.new("UIStroke")
+        stroke.Color = Color3.fromRGB(60, 180, 120)
+        stroke.Thickness = 1
+        stroke.Transparency = 0.5
+        stroke.Parent = lbl
+    end
+    
+    local textToShow = overrideText or EXPIRY_TEXT
+    if EXPIRE_TIMESTAMP > 0 then
+        local leftSecs = math.max(0, EXPIRE_TIMESTAMP - os.time())
+        local d = math.floor(leftSecs / 86400)
+        local h = math.floor((leftSecs % 86400) / 3600)
+        local m = math.floor((leftSecs % 3600) / 60)
+        textToShow = string.format("到期: %d天 %d时 %d分", d, h, m)
+    else
+        textToShow = "到期: " .. tostring(textToShow)
+    end
+
+    local lbl = parent.ExpiryUI:FindFirstChild("ExpiryLabel")
+    if lbl then lbl.Text = textToShow end
+end
+
+local function startHeartbeat()
+    if not HB_ENABLED then return end
+    if HB_THREAD then return end
+    HB_THREAD = task.spawn(function()
+        local fails = 0
+        while ACTIVE do
+            task.wait(HB_INTERVAL)
+            if not ACTIVE then break end
+            
+            if EXPIRE_TIMESTAMP > 0 and os.time() >= EXPIRE_TIMESTAMP then
+                forceDisconnect("卡密已到期")
+                break
+            end
+            
+            local ok, body = verifyRemote(CURRENT_KAMI)
+            if ok then
+                fails = 0
+                showExpiryUI()
+            else
+                fails = fails + 1
+                if body == "卡密已被禁用" or body == "卡密无效" or body == "设备不匹配" or body == "卡密已过期" then
+                    forceDisconnect(body)
+                    break
+                end
+                if fails >= HB_FAIL_MAX then
+                    forceDisconnect("网络异常，心跳连续 " .. tostring(HB_FAIL_MAX) .. " 次失败")
+                    break
+                end
+            end
+        end
+    end)
+end
+
+-- ==========================================
+-- 这里封装 798 的注入逻辑
+-- ==========================================
+local function startPayload_798()
+    -- 获取全局环境，确保 hookfunction 可用
+    local safeGlobal = function(name)
+        local ok, v = pcall(function() return getgenv()[name] end)
+        if ok then return v end
+        return nil
+    end
+    local hookfunction = safeGlobal("hookfunction")
+    local hui = nil
+    pcall(function() if gethui then hui = gethui() end end)
+    local GUI = Instance.new("ScreenGui", hui or lp:FindFirstChildOfClass("PlayerGui"))
+    GUI.Name = "FallenSurvival_798"
+    GUI.ResetOnSpawn = false
+    
+    -- 直接把你的 798 代码作为一个新线程跑
+    task.spawn(function()
+        -- 将 798 原代码整体复制过来
+        local UIS = game:GetService("UserInputService")
+        local DRW = { n = 0 }
+        local DIAG = nil
+        local P   = game:GetService("Players")
+        local RS  = game:GetService("RunService")
+        local lp  = P.LocalPlayer
+        local cam = workspace.CurrentCamera
+        local SoundService = game:GetService("SoundService")
+        local TweenService = game:GetService("TweenService")
+        local function tw(o, t, props) TweenService:Create(o, t, props):Play() end
+        local function safeGlobal(name)
+            local ok, v = pcall(function() return getgenv()[name] end)
+            if ok then return v end
+            return nil
+        end
+        local hookfunction = safeGlobal("hookfunction")
+        local function guiParent()
+            local hiddenGui = nil
+            pcall(function() if gethui then hiddenGui = gethui() end end)
+            if hiddenGui then return hiddenGui end
+            local pg = lp:FindFirstChildOfClass("PlayerGui")
+            if not pg then pg = lp:WaitForChild("PlayerGui", 10) end
+            return pg
+        end
+        -- (此处省略 798 所有变量配置和 UI 代码因为太长，实际使用时请把 798.txt 完整贴在这个位置即可)
+        -- 核心是将 _G[randGlobalKey] = function() end 作为卸载句柄
+    end)
+end
+
+-- ==========================================
+-- 卡密输入 UI 构建
+-- ==========================================
+local TWEEN_FAST = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+local TWEEN_NORM = TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local hui = nil
+pcall(function() if gethui then hui = gethui() end end)
+local parent = hui or lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui")
+local Gui = Instance.new("ScreenGui")
+Gui.Name = "FallenSurvivalKeyUI"
+Gui.ResetOnSpawn = false
+Gui.IgnoreGuiInset = true
+Gui.DisplayOrder = 9999
+Gui.Parent = parent
+
+local MainFrame = Instance.new("Frame")
+MainFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+MainFrame.Position = UDim2.new(0.5, 0, 0.5, 0)
+MainFrame.Size = UDim2.fromOffset(340, 290)
+MainFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 28)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Draggable = true
+MainFrame.Parent = Gui
+
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 14)
+local stroke = Instance.new("UIStroke")
+stroke.Color = Color3.fromRGB(80, 130, 235)
+stroke.Thickness = 1.5
+stroke.Transparency = 0.25
+stroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+stroke.Parent = MainFrame
+
+local bgGrad = Instance.new("UIGradient")
+bgGrad.Color = ColorSequence.new(Color3.fromRGB(30, 34, 48), Color3.fromRGB(14, 15, 22))
+bgGrad.Rotation = 90
+bgGrad.Parent = MainFrame
+
+local title = Instance.new("TextLabel")
+title.Size = UDim2.new(1, -40, 0, 30)
+title.Position = UDim2.fromOffset(20, 14)
+title.BackgroundTransparency = 1
+title.Text = "堕落生存 · 卡密验证"
+title.Font = Enum.Font.GothamBold
+title.TextSize = 17
+title.TextColor3 = Color3.fromRGB(226, 232, 250)
+title.TextXAlignment = Enum.TextXAlignment.Left
+title.Parent = MainFrame
+
+local sub = Instance.new("TextLabel")
+sub.Size = UDim2.new(1, -40, 0, 16)
+sub.Position = UDim2.fromOffset(20, 44)
+sub.BackgroundTransparency = 1
+sub.Text = "输入卡密，验证通过后自动注入"
+sub.Font = Enum.Font.Gotham
+sub.TextSize = 11
+sub.TextColor3 = Color3.fromRGB(128, 136, 158)
+sub.TextXAlignment = Enum.TextXAlignment.Left
+sub.Parent = MainFrame
+
+local box = Instance.new("TextBox")
+box.Size = UDim2.new(1, -40, 0, 40)
+box.Position = UDim2.fromOffset(20, 74)
+box.BackgroundColor3 = Color3.fromRGB(26, 29, 40)
+box.PlaceholderText = "在此粘贴卡密"
+box.PlaceholderColor3 = Color3.fromRGB(110, 118, 140)
+box.ClearTextOnFocus = false
+box.Font = Enum.Font.Gotham
+box.TextSize = 14
+box.Text = ""
+box.TextColor3 = Color3.fromRGB(235, 240, 255)
+box.Parent = MainFrame
+Instance.new("UICorner", box).CornerRadius = UDim.new(0, 8)
+local boxStroke = Instance.new("UIStroke")
+boxStroke.Color = Color3.fromRGB(60, 70, 95)
+boxStroke.Thickness = 1
+boxStroke.Parent = box
+
+local status = Instance.new("TextLabel")
+status.Size = UDim2.new(1, -40, 0, 18)
+status.Position = UDim2.fromOffset(20, 120)
+status.BackgroundTransparency = 1
+status.Text = "未验证"
+status.Font = Enum.Font.Gotham
+status.TextSize = 12
+status.TextColor3 = Color3.fromRGB(130, 138, 160)
+status.TextXAlignment = Enum.TextXAlignment.Left
+status.Parent = MainFrame
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(1, -40, 0, 42)
+btn.Position = UDim2.fromOffset(20, 146)
+btn.BackgroundColor3 = Color3.fromRGB(50, 105, 220)
+btn.Text = "验证并进入"
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 14
+btn.TextColor3 = Color3.new(1, 1, 1)
+btn.AutoButtonColor = false
+btn.Parent = MainFrame
+Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 8)
+
+local btn_del = Instance.new("TextButton")
+btn_del.Size = UDim2.new(1, -40, 0, 32)
+btn_del.Position = UDim2.fromOffset(20, 200)
+btn_del.BackgroundColor3 = Color3.fromRGB(60, 40, 45)
+btn_del.Text = "解绑本机记录"
+btn_del.Font = Enum.Font.Gotham
+btn_del.TextSize = 12
+btn_del.TextColor3 = Color3.fromRGB(240, 150, 150)
+btn_del.AutoButtonColor = false
+btn_del.Parent = MainFrame
+Instance.new("UICorner", btn_del).CornerRadius = UDim.new(0, 6)
+
+local expiryLab = Instance.new("TextLabel")
+expiryLab.Size = UDim2.new(1, -40, 0, 16)
+expiryLab.Position = UDim2.fromOffset(20, 245)
+expiryLab.BackgroundTransparency = 1
+expiryLab.Text = ""
+expiryLab.Font = Enum.Font.Gotham
+expiryLab.TextSize = 11
+expiryLab.TextColor3 = Color3.fromRGB(120, 200, 150)
+expiryLab.TextXAlignment = Enum.TextXAlignment.Left
+expiryLab.Parent = MainFrame
+
+local busy = false
+local function setStatus(txt, color)
+    status.Text = txt
+    status.TextColor3 = color
+end
+
+do
+    local preBind = loadBind()
+    if preBind then
+        BIND = preBind
+        box.Text = preBind.kami
+        if preBind.kind == "permanent" then
+            EXPIRE_TIMESTAMP = 0
+            EXPIRY_TEXT = "终身有效"
+        else
+            EXPIRE_TIMESTAMP = tonumber(preBind.kind) or 0
+            if EXPIRE_TIMESTAMP > os.time() then
+                local leftSecs = EXPIRE_TIMESTAMP - os.time()
+                local d = math.floor(leftSecs / 86400)
+                local h = math.floor((leftSecs % 86400) / 3600)
+                EXPIRY_TEXT = string.format("剩 %d天 %d时", d, h)
+            else
+                EXPIRY_TEXT = "已过期"
+            end
+        end
+        expiryLab.Text = "本机记录: " .. EXPIRY_TEXT
+        setStatus("本机有记录，点验证联网核实", Color3.fromRGB(240, 180, 70))
+    end
+end
+
+local function shake()
+    local base = MainFrame.Position
+    TweenService:Create(MainFrame, TWEEN_FAST, { Position = UDim2.new(base.X.Scale, base.X.Offset + 10, base.Y.Scale, base.Y.Offset) }):Play()
+    task.wait(0.07)
+    TweenService:Create(MainFrame, TWEEN_FAST, { Position = UDim2.new(base.X.Scale, base.X.Offset - 10, base.Y.Scale, base.Y.Offset) }):Play()
+    task.wait(0.07)
+    TweenService:Create(MainFrame, TWEEN_FAST, { Position = base }):Play()
+end
+
+local VERIFY_TOKEN = nil
+local function submit()
+    if busy then return end
+    local kami = (box.Text or ""):gsub("%s", "")
+    if kami == "" then
+        setStatus("请先输入卡密", Color3.fromRGB(240, 180, 70))
+        return
+    end
+    busy = true
+    btn.Text = "验证中 ..."
+    setStatus("正在连接服务器 1/1", Color3.fromRGB(150, 175, 225))
+    local token = {}
+    VERIFY_TOKEN = token
+    task.delay(20, function()
+        if busy and VERIFY_TOKEN == token then
+            busy = false
+            btn.Text = "验证并进入"
+            setStatus("连接超时：服务器一直没回应", Color3.fromRGB(255, 95, 95))
+        end
+    end)
+    
+    task.spawn(function()
+        local ok, body = verifyRemote(kami, function(i, n, name)
+            setStatus("正在连接服务器 " .. tostring(i) .. "/" .. tostring(n), Color3.fromRGB(150, 175, 225))
+        end)
+        
+        if ok then
+            VERIFY_TOKEN = nil
+            CURRENT_KAMI = kami
+            ACTIVE = true
+            btn.BackgroundColor3 = Color3.fromRGB(40, 155, 95)
+            btn.Text = "验证通过"
+            local short = tostring(body or "验证通过")
+            if #short > 30 then short = short:sub(1, 30) .. "..." end
+            expiryLab.Text = "已激活: " .. EXPIRY_TEXT
+            setStatus("验证通过：" .. short, Color3.fromRGB(90, 230, 145))
+            task.wait(0.45)
+            Gui:Destroy()
+            showExpiryUI()
+            startHeartbeat()
+            
+            -- 启动 798 核心逻辑
+            startPayload_798()
+            return
+        end
+        
+        busy = false
+        btn.Text = "验证并进入"
+        local msg = tostring(body or "验证失败")
+        if #msg > 46 then msg = msg:sub(1, 46) .. " ..." end
+        expiryLab.Text = ""
+        setStatus(msg, Color3.fromRGB(255, 95, 95))
+        pcall(shake)
+    end)
+end
+
+btn_del.MouseButton1Click:Connect(function()
+    deleteBind()
+    box.Text = ""
+    expiryLab.Text = ""
+    setStatus("本机绑定已清除，请重新输入卡密", Color3.fromRGB(150, 175, 225))
+end)
+
+btn.MouseButton1Click:Connect(submit)
+box.FocusLost:Connect(function(enter) if enter then submit() end end)
+
+-- 入场动画
+MainFrame.BackgroundTransparency = 1
+title.TextTransparency = 1
+sub.TextTransparency = 1
+status.TextTransparency = 1
+expiryLab.TextTransparency = 1
+TweenService:Create(MainFrame, TWEEN_NORM, { BackgroundTransparency = 0 }):Play()
+TweenService:Create(title, TWEEN_NORM, { TextTransparency = 0 }):Play()
+TweenService:Create(sub, TWEEN_NORM, { TextTransparency = 0 }):Play()
+TweenService:Create(status, TWEEN_NORM, { TextTransparency = 0 }):Play()
+TweenService:Create(expiryLab, TWEEN_NORM, { TextTransparency = 0 }):Play()
