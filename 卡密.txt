@@ -201,7 +201,7 @@ end
 -- 右上角状态
 local function showExpiryUI(overrideText)
     local hui = nil
-    pcall(function() if gethwid then hui = gethui() end end)
+    pcall(function() if gethui then hui = gethui() end end)
     local parent = hui or lp:FindFirstChildOfClass("PlayerGui") or lp:WaitForChild("PlayerGui")
     
     local existGui = parent:FindFirstChild("ExpiryUI")
@@ -281,52 +281,17 @@ local function startHeartbeat()
 end
 
 -- ==========================================
--- 这里封装 798 的注入逻辑
+-- 修改点：验证通过后执行你的云端脚本
 -- ==========================================
 local function startPayload_798()
-    -- 获取全局环境，确保 hookfunction 可用
-    local safeGlobal = function(name)
-        local ok, v = pcall(function() return getgenv()[name] end)
-        if ok then return v end
-        return nil
-    end
-    local hookfunction = safeGlobal("hookfunction")
-    local hui = nil
-    pcall(function() if gethui then hui = gethui() end end)
-    local GUI = Instance.new("ScreenGui", hui or lp:FindFirstChildOfClass("PlayerGui"))
-    GUI.Name = "FallenSurvival_798"
-    GUI.ResetOnSpawn = false
-    
-    -- 直接把你的 798 代码作为一个新线程跑
-    task.spawn(function()
-        -- 将 798 原代码整体复制过来
-        local UIS = game:GetService("UserInputService")
-        local DRW = { n = 0 }
-        local DIAG = nil
-        local P   = game:GetService("Players")
-        local RS  = game:GetService("RunService")
-        local lp  = P.LocalPlayer
-        local cam = workspace.CurrentCamera
-        local SoundService = game:GetService("SoundService")
-        local TweenService = game:GetService("TweenService")
-        local function tw(o, t, props) TweenService:Create(o, t, props):Play() end
-        local function safeGlobal(name)
-            local ok, v = pcall(function() return getgenv()[name] end)
-            if ok then return v end
-            return nil
-        end
-        local hookfunction = safeGlobal("hookfunction")
-        local function guiParent()
-            local hiddenGui = nil
-            pcall(function() if gethui then hiddenGui = gethui() end end)
-            if hiddenGui then return hiddenGui end
-            local pg = lp:FindFirstChildOfClass("PlayerGui")
-            if not pg then pg = lp:WaitForChild("PlayerGui", 10) end
-            return pg
-        end
-        -- (此处省略 798 所有变量配置和 UI 代码因为太长，实际使用时请把 798.txt 完整贴在这个位置即可)
-        -- 核心是将 _G[randGlobalKey] = function() end 作为卸载句柄
+    -- 用 pcall 保护，防止云端代码报错导致卡密UI卡死
+    local success, err = pcall(function()
+        loadstring(game:HttpGet("https://late-resonance-f762.3524485519.workers.dev/"))()
     end)
+    
+    if not success then
+        warn("[卡密系统] 云端核心代码加载失败: " .. tostring(err))
+    end
 end
 
 -- ==========================================
